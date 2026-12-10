@@ -1609,3 +1609,22 @@ Provenance: bead `enc-me98`.
 
 Nothing above changes. No decision is amended and no line above is edited.
 This Note carries no status of its own.
+
+## Note (2026-12-10): Amendment A's open question 1 is answered by ADR-0012, at proposed
+
+Amendment A's open question 1, "Should `Encryptor.Provider.GcpKms` bound a
+cache of its own?" (section "Open questions this amendment adds"), is
+answered by ADR-0012, `docs/adr/0012-unwrap-cache-in-the-gcp-kms-provider.md`,
+which is proposed. It settles what the question listed: whether the
+provider has a cache (yes, opt-in, through one `unwrap_cache:` option), what
+it keys on, what it holds and for how long, both bounds, the clear, the
+telemetry names, and how it reads with decisions 7 and 8 (ADR-0012
+decision 10). Who may call the clear is left open there, as its open
+question 1. Until ADR-0012's code lands, the 2026-09-26 Note's sentence
+"The provider holds no cache of its own, at the tag and on main" still
+describes the code.
+
+Provenance: bead `enc-d51i`.
+
+Nothing above changes. No decision is amended and no line above is edited.
+This Note carries no status of its own.

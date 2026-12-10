@@ -13,6 +13,7 @@
 | [0009](0009-scope-names-the-keys-owner.md) | Scope names the key's owner, and the v1 wire spellings stay constants behind it | accepted (2026-09-24, amended) |
 | [0010](0010-suspension-through-a-store-behaviour.md) | A suspension is read from a store behaviour, the per-node ETS set is its default, and a shared store is the host's | accepted (2026-09-24) |
 | [0011](0011-publish-from-the-release-workflow-on-a-tag-push.md) | A version tag pushed on the default branch publishes the package from the release workflow, and nobody publishes by hand | accepted (2026-10-10) |
+| [0012](0012-unwrap-cache-in-the-gcp-kms-provider.md) | The GCP KMS provider may keep a bounded, per-node cache of unwrapped scope keys, in a named process the host starts | proposed (2026-12-10) |
 
 New ADRs: next number, same three-section format (Context, Decision,
 Consequences), plus typespecs, at least one worked example, and any open
