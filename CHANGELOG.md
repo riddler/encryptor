@@ -6,9 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Entries for unreleased work are not written here directly. Each issue drops a
-fragment in [`changelog.d/`](https://github.com/riddler/encryptor/blob/v0.9.0/changelog.d/README.md); the fragments are assembled
+fragment in [`changelog.d/`](https://github.com/riddler/encryptor/blob/v0.10.0/changelog.d/README.md); the fragments are assembled
 into a version section at release. See that README for the format and for when a
 change warrants an entry at all.
+
+## [0.10.0] - 2026-12-10
+
+### Added
+
+- `Encryptor.Provider.GcpKms` takes a new `unwrap_cache:` option naming a running `Encryptor.Provider.GcpKms.UnwrapCache`, a bounded, per-node cache of unwrapped scope keys the host starts ahead of the vault with a required `max_age:` (seconds) and `max_entries:`, so a second resolution of one scope key version inside `max_age` makes no Cloud KMS `Decrypt`; with the option absent the provider behaves exactly as before.
+- A cached scope key is resident in node memory for up to `max_age` plus the sweep interval, and an entry is deleted, not overwritten, so a crash dump can contain it: a host that sets `unwrap_cache:` keeps crash dumps off or off retained storage.
+- `Encryptor.Provider.GcpKms.UnwrapCache.clear/2` deletes one scope's entries, or all, on this node, and `clear_cluster/3` does so on every listed node and names the nodes it did not reach; neither is gated by the library, the host decides who may call them, and each answers a count or a node list only.
+- With the option set and the cache process not running, or a `clock:` that answers anything but an integer, resolution calls `Decrypt` as before and stores nothing; a failed `Decrypt` is never cached.
+- The telemetry events `[:encryptor, :unwrap_cache, :hit | :missed | :bypassed | :evicted | :cleared]` join `Encryptor.Telemetry.events/0`; they carry the cache's name and never a scope reference, key id, selector, version or key material.
 
 ## [0.9.0] - 2026-10-20
 
