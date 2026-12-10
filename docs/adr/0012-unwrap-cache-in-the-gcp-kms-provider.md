@@ -405,3 +405,38 @@ If `MyApp.UnwrapCache` is not running, both decrypts succeed, each calls
      stops and restarts the cache process, and decision 8 is withdrawn.
 
    This record chooses none of them. Owner: the operator.
+
+## Amendment A (2026-12-10): open question 1 is answered, no gate in the library
+
+Status: proposed (2026-12-10)
+
+This Amendment answers the record's open question 1, "Who may call the
+clear, and does this package gate it?" (section "Open questions"), with its
+candidate (a), ruled by the operator, 2026-12-10.
+
+**A1. This package does not gate the clear, and the host owns
+authorization.** `clear/2` and `clear_cluster/3` carry no token, no check
+and no caller rule. They are documented as callable by any code on a
+connected node: code on the node may call `clear/2` as it may call any
+exported function, and any node connected to it may reach it the same way.
+This package adds no authority that Erlang distribution does not already
+grant, and it ships no web, job or admin surface that reaches either
+function. Who in the host may trigger a clear is the host's rule.
+
+**A2. The answer is a count and a node list only.** `clear/2` answers
+`{:ok, count}` and `clear_cluster/3` answers
+`{:ok, %{cleared: nodes, failed: nodes}}`, as decision 8 states; neither
+carries key material, a key id or a resource name. The count says whether
+the scope had entries on that node, so a host does not hand it to a caller
+it would not let read that fact.
+
+**A3. What a wrongful clear costs.** A clear deletes entries in node memory
+and nothing durable: a call made by code the host did not mean to allow
+costs at most one extra `Decrypt` per scope key version per node.
+
+Decision 8 stands under this answer, as that decision says it stands under
+candidates (a) and (b). Candidates (b), a clear token given at start, and
+(c), no clear in the library, are not taken. The record's open question 1 is
+closed by this Amendment; the question's text above is not edited.
+
+Nothing above changes. No decision is amended and no line above is edited.
