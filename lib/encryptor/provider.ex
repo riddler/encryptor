@@ -40,6 +40,12 @@ defmodule Encryptor.Provider do
   the process is an implementation detail of the callback, never something the
   vault or the host talks to directly.
 
+  One exception, and only one: `Encryptor.Provider.GcpKms.UnwrapCache` is a
+  process the host starts and names, and `Encryptor.Provider.GcpKms` addresses
+  it through its `unwrap_cache:` option, because a store that delegates to
+  that provider is the vault's provider and nothing would start a
+  `child_spec/1` of the provider it delegates to (ADR-0012 decision 6).
+
   ## Both resolution callbacks run on the caller's process
 
   Synchronously, with no task pool and no vault-side timeout wrapper. A

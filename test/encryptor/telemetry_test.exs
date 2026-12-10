@@ -3,7 +3,10 @@ defmodule Encryptor.TelemetryTest do
 
   alias Encryptor.EncryptVaults
   alias Encryptor.Error
+  alias Encryptor.GcpKmsCase
   alias Encryptor.LifecycleVaults
+  alias Encryptor.Provider.GcpKms
+  alias Encryptor.Provider.GcpKms.UnwrapCache
   alias Encryptor.Telemetry
   alias Encryptor.TelemetryVaults
   alias Encryptor.Vault
@@ -30,7 +33,9 @@ defmodule Encryptor.TelemetryTest do
     :reference_check,
     :scope_ref,
     :action,
-    :store
+    :store,
+    :reason,
+    :target
   ]
 
   @allowed_measurement_keys [:duration, :system_time, :size, :candidates, :count]
@@ -90,7 +95,11 @@ defmodule Encryptor.TelemetryTest do
     # ADR-0006 decision 3 permits ("Adding a name ... is additive").
     # sabotage: dropped [:encryptor, :suspension, :changed] from
     # @vault_events - red.
-    test "events/0 is the closed list ADR-0006 decision 3 fixes, with ADR-0010's addition" do
+    #
+    # ADR-0012 decision 9 adds the five [:encryptor, :unwrap_cache, _] names.
+    # sabotage: dropped [:encryptor, :unwrap_cache, :bypassed] from
+    # @unwrap_cache_events - red.
+    test "events/0 is the closed list ADR-0006 decision 3 fixes, with ADR-0010's and ADR-0012's additions" do
       assert Telemetry.events() == [
                [:encryptor, :vault, :started],
                [:encryptor, :vault, :stopped],
@@ -104,8 +113,29 @@ defmodule Encryptor.TelemetryTest do
                [:encryptor, :rekey, :start],
                [:encryptor, :rekey, :stop],
                [:encryptor, :provider, :start],
-               [:encryptor, :provider, :stop]
+               [:encryptor, :provider, :stop],
+               [:encryptor, :unwrap_cache, :hit],
+               [:encryptor, :unwrap_cache, :missed],
+               [:encryptor, :unwrap_cache, :bypassed],
+               [:encryptor, :unwrap_cache, :evicted],
+               [:encryptor, :unwrap_cache, :cleared]
              ]
+    end
+
+    # ADR-0006 decision 3 and the moduledoc: Encryptor.Telemetry is the only
+    # module in lib/ that calls :telemetry.execute/3. Comment lines are not
+    # call sites.
+    # sabotage: called :telemetry.execute/3 directly from
+    # UnwrapCache.handle_call({:clear, _}, ...) - red, two files.
+    test "lib/ has one :telemetry.execute/3 call site" do
+      callers =
+        for path <- Path.wildcard("lib/**/*.ex"),
+            line <- File.stream!(path),
+            not String.starts_with?(String.trim_leading(line), "#"),
+            String.contains?(line, ":telemetry.execute("),
+            do: path
+
+      assert callers == ["lib/encryptor/telemetry.ex"]
     end
 
     # sabotage: made the {:key_unavailable, _} clause return the whole tuple
@@ -398,6 +428,9 @@ defmodule Encryptor.TelemetryTest do
       # ADR-0010's event. sabotage: dropped its emission on a successful
       # write - red, because the sweep then misses a name in events/0.
       :ok = Vault.suspend(TelemetryVaults.Merchant, "merchant_z")
+      # ADR-0012's five events. sabotage: added :scope_ref to the :hit
+      # metadata - red.
+      unwrap_cache_scenario()
 
       events = drain()
 
@@ -492,6 +525,9 @@ defmodule Encryptor.TelemetryTest do
       # passed the selector as the event's :store - red.
       :ok = Vault.suspend(LifecycleVaults.Cached, "scope-42")
       :ok = Vault.reinstate(LifecycleVaults.Cached, "scope-42")
+      # ADR-0012's five events: the cache's name and atoms, nothing else.
+      # sabotage: passed the row's key_id as the :missed event's :cache - red.
+      unwrap_cache_scenario()
       {:error, %Error{}} = LifecycleVaults.Unconfigured.start_link([])
       Supervisor.stop(pid)
 
@@ -521,5 +557,78 @@ defmodule Encryptor.TelemetryTest do
       refute check in values
       refute "scope-42" in values
     end
+  end
+
+  describe "the unwrap cache events (ADR-0012 decision 9)" do
+    # sabotage: added :material to the :missed metadata - red, the key is not
+    # in the literal list below.
+    test "metadata and measurements are the record's lists and nothing else" do
+      capture(Enum.filter(Telemetry.events(), &match?([:encryptor, :unwrap_cache, _], &1)))
+
+      :ok = Telemetry.unwrap_cache_hit(:enc_cache_a)
+      :ok = Telemetry.unwrap_cache_missed(:enc_cache_a, 10, {:ok, :descriptor})
+      :ok = Telemetry.unwrap_cache_missed(:enc_cache_a, 10, {:error, {:key_unavailable, "x"}})
+      :ok = Telemetry.unwrap_cache_bypassed(:enc_cache_a)
+      :ok = Telemetry.unwrap_cache_evicted(:enc_cache_a, 1, :capacity)
+      :ok = Telemetry.unwrap_cache_cleared(:enc_cache_a, 2, :scope)
+
+      events = drain()
+
+      assert length(events) == 6
+
+      Enum.each(events, fn {name, measurements, metadata} ->
+        assert Map.keys(metadata) -- [:cache, :outcome, :reason_tag, :reason, :target] == [],
+               "#{inspect(name)} carried a metadata key ADR-0012 does not list"
+
+        assert Map.keys(measurements) -- [:system_time, :duration, :count] == [],
+               "#{inspect(name)} carried a measurement ADR-0012 does not list"
+
+        assert metadata.cache == :enc_cache_a
+      end)
+    end
+
+    # sabotage: put the whole reason in :reason_tag - red, the status rides.
+    test "a failed Decrypt is reduced to its tag" do
+      capture([[:encryptor, :unwrap_cache, :missed]])
+
+      reason = {:invalid_key_descriptor, {:kms_refused, 404}}
+      :ok = Telemetry.unwrap_cache_missed(:enc_cache_a, 10, {:error, reason})
+
+      assert [{_name, %{duration: 10}, metadata}] = drain()
+
+      assert metadata == %{
+               cache: :enc_cache_a,
+               outcome: :error,
+               reason_tag: :invalid_key_descriptor
+             }
+
+      refute inspect(metadata, limit: :infinity) =~ "404"
+    end
+  end
+
+  # Every one of ADR-0012's five events, once: a miss and a hit through the
+  # provider, a bypass through a provider naming no running cache, an
+  # eviction at the bound and a clear.
+  defp unwrap_cache_scenario do
+    cache = :"enc_telemetry_cache_#{System.unique_integer([:positive])}"
+
+    start_supervised!(
+      {UnwrapCache, name: cache, max_age: 60, max_entries: 1, sweep_interval: :infinity}
+    )
+
+    {_state, row} = GcpKmsCase.provisioned("scope-42")
+    store = fn ref -> if ref == row.scope_ref, do: {:ok, [row]}, else: {:ok, []} end
+    clock = fn -> 0 end
+    state = GcpKmsCase.state(store: store, unwrap_cache: [name: cache, clock: clock])
+    absent = GcpKmsCase.state(store: store, unwrap_cache: [name: :enc_telemetry_absent])
+
+    {:ok, _keys} = GcpKms.decryption_keys(state, "scope-42")
+    {:ok, _keys} = GcpKms.decryption_keys(state, "scope-42")
+    {:ok, _keys} = GcpKms.decryption_keys(absent, "scope-42")
+
+    :ok = UnwrapCache.put(cache, {"other", 1, "ns", "name", <<0::256>>}, <<1::256>>, 0)
+    {:ok, 1} = UnwrapCache.clear(cache, :all)
+
+    :ok
   end
 end

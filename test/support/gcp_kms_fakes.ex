@@ -308,6 +308,32 @@ defmodule Encryptor.GcpKmsVaults do
     end
   end
 
+  defmodule Cached do
+    @moduledoc """
+    A scoped vault behind the GCP KMS wrap-provider with its unwrap cache set.
+
+    The test starts it with `provider: {Encryptor.Provider.GcpKms, opts}`,
+    where `opts` names the store, the transport and the `unwrap_cache:` option
+    it wants, and `init/1` adds the rest of the options and the reference
+    subkey, which is key material and so never a start option.
+    """
+
+    use Encryptor.Vault, otp_app: :encryptor, context_profile: :scoped, cache: false
+
+    @doc "Layer 5: the provider and the reference subkey, both key material."
+    def init(config) do
+      {Encryptor.Provider.GcpKms, extra} = Keyword.fetch!(config, :provider)
+
+      {:ok,
+       Keyword.merge(config,
+         provider:
+           {Encryptor.Provider.GcpKms,
+            Keyword.merge(Encryptor.GcpKmsVaults.provider_opts(), extra)},
+         reference_subkey: Encryptor.GcpKmsCase.subkey()
+       )}
+    end
+  end
+
   defmodule NotProvisionable do
     @moduledoc "A single-key vault whose provider has no provision callback."
 
@@ -345,4 +371,44 @@ defmodule Encryptor.GcpKms.DecryptStatusKms do
       Fake.request(method, url, headers, body, opts)
     end
   end
+end
+
+defmodule Encryptor.GcpKms.CountingKms do
+  @moduledoc "A working client that reports each Decrypt, and fails one on request."
+
+  # Every `Decrypt` is sent to the calling process as `{:kms_decrypt, key_id}`,
+  # which is how the unwrap cache's tests count the calls a hit saved. A test
+  # that wants a `Decrypt` to fail puts a list of statuses in the calling
+  # process's dictionary under this module's name: each `Decrypt` takes the
+  # head, a 200 or an empty list answers as the working fake does. The
+  # provider calls the client on the caller's process, so this is safe in an
+  # `async: true` test.
+  alias Encryptor.GcpKms.Fake
+
+  @doc false
+  def request(method, url, headers, body, opts) do
+    if String.ends_with?(url, ":decrypt") do
+      send(self(), {:kms_decrypt, Fake.key_id(url)})
+      answer(next_status(), method, url, headers, body, opts)
+    else
+      Fake.request(method, url, headers, body, opts)
+    end
+  end
+
+  defp next_status do
+    case Process.get(__MODULE__, []) do
+      [status | rest] ->
+        Process.put(__MODULE__, rest)
+        status
+
+      [] ->
+        200
+    end
+  end
+
+  defp answer(200, method, url, headers, body, opts),
+    do: Fake.request(method, url, headers, body, opts)
+
+  defp answer(status, _method, _url, _headers, _body, _opts),
+    do: {:ok, %{status: status, body: ~s({"error": "status"})}}
 end

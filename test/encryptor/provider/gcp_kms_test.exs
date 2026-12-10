@@ -15,6 +15,7 @@ defmodule Encryptor.Provider.GcpKmsTest do
   use Encryptor.Provider.Conformance
 
   alias Encryptor.Envelope
+  alias Encryptor.GcpKms.CountingKms
   alias Encryptor.GcpKms.DecryptStatusKms
   alias Encryptor.GcpKms.EchoKms
   alias Encryptor.GcpKms.EncryptFailsKms
@@ -25,14 +26,17 @@ defmodule Encryptor.Provider.GcpKmsTest do
   alias Encryptor.GcpKms.ShortKeyKms
   alias Encryptor.GcpKms.UnreachableKms
   alias Encryptor.GcpKmsCase
+  alias Encryptor.GcpKmsVaults
   alias Encryptor.Key.Aes
   alias Encryptor.Provider.GcpKms
   alias Encryptor.Provider.GcpKms.Aad
   alias Encryptor.Provider.GcpKms.Api
+  alias Encryptor.Provider.GcpKms.UnwrapCache
   alias Encryptor.Vault.Reference
 
   @selector "scope-42"
   @unknown "scope-99"
+  @other "scope-43"
 
   @impl true
   def provider_case do
@@ -578,6 +582,557 @@ defmodule Encryptor.Provider.GcpKmsTest do
       assert {:error, {:invalid_key_descriptor, {:kms_refused, 400}}} =
                GcpKms.decryption_keys(state, @selector)
     end
+  end
+
+  describe "the unwrap cache (ADR-0012)" do
+    # Time is an argument: the provider reads the clock below in the calling
+    # process, and a test moves it with at/1. Nothing sleeps.
+    setup do
+      cache = :"enc_gcp_kms_cache_#{System.unique_integer([:positive])}"
+      clock = fn -> Process.get(:enc_b8vs_now, 0) end
+
+      start_supervised!(
+        {UnwrapCache, name: cache, max_age: 60, max_entries: 16, sweep_interval: :infinity}
+      )
+
+      capture(cache)
+
+      %{cache: cache, option: [name: cache, clock: clock]}
+    end
+
+    # sabotage: init/1 stored unwrap_cache: %{} when absent - red; with the
+    # option absent the state must carry nil, so unwrap/3 takes 0.9.0's path.
+    test "init/1 without the option keeps today's state" do
+      assert {:ok, %{unwrap_cache: nil}} = GcpKms.init(GcpKmsCase.opts())
+    end
+
+    test "init/1 accepts a name and a clock", %{cache: cache, option: option} do
+      assert {:ok, %{unwrap_cache: %{name: ^cache, clock: clock}}} =
+               GcpKms.init(GcpKmsCase.opts(unwrap_cache: option))
+
+      assert clock.() == 0
+    end
+
+    test "init/1 defaults the clock to monotonic milliseconds", %{cache: cache} do
+      assert {:ok, state} = GcpKms.init(GcpKmsCase.opts(unwrap_cache: [name: cache]))
+      assert is_integer(state.unwrap_cache.clock.())
+    end
+
+    # sabotage: accepted any term as the name - red.
+    test "init/1 refuses a name that is not an atom" do
+      assert {:error, {:invalid_config, :provider, :unwrap_cache}} =
+               GcpKms.init(GcpKmsCase.opts(unwrap_cache: [name: "cache"]))
+
+      assert {:error, {:invalid_config, :provider, :unwrap_cache}} =
+               GcpKms.init(GcpKmsCase.opts(unwrap_cache: [clock: fn -> 0 end]))
+    end
+
+    # sabotage: accepted any term as the clock - red.
+    test "init/1 refuses a clock that is not a zero-arity function", %{cache: cache} do
+      assert {:error, {:invalid_config, :provider, {:not_a_closure, :unwrap_cache_clock}}} =
+               GcpKms.init(GcpKmsCase.opts(unwrap_cache: [name: cache, clock: :now]))
+    end
+
+    # sabotage: dropped the unknown-key check from unwrap_cache_option/1 -
+    # red; a bound given here would read as set and be ignored.
+    test "init/1 refuses an unknown key inside the option", %{cache: cache} do
+      assert {:error, {:invalid_config, :provider, :unwrap_cache}} =
+               GcpKms.init(GcpKmsCase.opts(unwrap_cache: [name: cache, max_age: 60]))
+
+      assert {:error, {:invalid_config, :provider, :unwrap_cache}} =
+               GcpKms.init(GcpKmsCase.opts(unwrap_cache: :yes))
+    end
+
+    # The bypass (ADR-0012 decision 7) is the runtime answer to a cache that
+    # is not running, so init/1 does not look for the process.
+    test "init/1 does not require the process to be running" do
+      assert {:ok, %{unwrap_cache: %{name: :enc_no_such_cache}}} =
+               GcpKms.init(GcpKmsCase.opts(unwrap_cache: [name: :enc_no_such_cache]))
+    end
+
+    # sabotage: fetch/3 ignored the age - red on row 2's twin below; here,
+    # answered :miss always - red, 2 Decrypt calls.
+    test "a second call inside max_age makes no Decrypt", %{cache: cache, option: option} do
+      {_state, row} = GcpKmsCase.provisioned(@selector)
+      state = cached(option, store([row]))
+
+      at(0)
+      assert {:ok, [%Aes{material: m1}]} = GcpKms.decryption_keys(state, @selector)
+      at(59_999)
+      assert {:ok, [%Aes{material: ^m1}]} = GcpKms.decryption_keys(state, @selector)
+
+      assert decrypts() == 1
+      assert events(cache) == [:missed, :hit]
+    end
+
+    # sabotage: fetch/3 ignored the age - red, 1 Decrypt.
+    test "a call at max_age unwraps again", %{option: option} do
+      {_state, row} = GcpKmsCase.provisioned(@selector)
+      state = cached(option, store([row]))
+
+      at(0)
+      {:ok, _keys} = GcpKms.decryption_keys(state, @selector)
+      at(60_000)
+      {:ok, _keys} = GcpKms.decryption_keys(state, @selector)
+
+      assert decrypts() == 2
+    end
+
+    # sabotage: consulted a default cache when the option was absent - red.
+    test "without the option, one Decrypt per call and no cache event" do
+      {_state, row} = GcpKmsCase.provisioned(@selector)
+      state = GcpKmsCase.state(store: store([row]), http_client: CountingKms)
+
+      {:ok, _keys} = GcpKms.decryption_keys(state, @selector)
+      {:ok, _keys} = GcpKms.decryption_keys(state, @selector)
+
+      assert decrypts() == 2
+      assert own_events() == []
+    end
+
+    # sabotage: dropped the version from cache_key/2 - red, the second
+    # version is served the first's material.
+    test "two versions are two entries", %{option: option} do
+      {provisioning, first} = GcpKmsCase.provisioned(@selector)
+      second = next_version(provisioning, first)
+      state = cached(option, store([second, first]))
+
+      assert {:ok, [newest, previous]} = GcpKms.decryption_keys(state, @selector)
+      assert decrypts() == 2
+      assert {:ok, [^newest, ^previous]} = GcpKms.decryption_keys(state, @selector)
+      assert decrypts() == 0
+      refute newest.material == previous.material
+    end
+
+    # sabotage: dropped the wrapped digest from cache_key/2 - red, the old
+    # material is served for the re-wrapped row.
+    test "a re-wrapped row at the same version does not reuse the old entry", %{option: option} do
+      {provisioning, row} = GcpKmsCase.provisioned(@selector)
+      rewrapped = rewrap(provisioning, row)
+      Process.put(:enc_b8vs_rows, [row])
+      state = cached(option, fn _ref -> {:ok, Process.get(:enc_b8vs_rows)} end)
+
+      {:ok, [first]} = GcpKms.decryption_keys(state, @selector)
+      assert decrypts() == 1
+
+      Process.put(:enc_b8vs_rows, [rewrapped])
+      {:ok, [second]} = GcpKms.decryption_keys(state, @selector)
+
+      assert decrypts() == 1
+      refute second.material == first.material
+    end
+
+    # sabotage: on a failed Decrypt after a miss, served the expired entry
+    # (stale-on-error) - red.
+    test "an expired entry and Cloud KMS down answer no stale key", %{option: option} do
+      {_state, row} = GcpKmsCase.provisioned(@selector)
+      state = cached(option, store([row]))
+
+      at(0)
+      {:ok, _keys} = GcpKms.decryption_keys(state, @selector)
+      Process.put(CountingKms, [503])
+      at(60_000)
+
+      assert {:error, {:key_unavailable, @selector}} = GcpKms.decryption_keys(state, @selector)
+
+      at(60_001)
+      assert {:ok, _keys} = GcpKms.decryption_keys(state, @selector)
+      assert decrypts() == 3
+    end
+
+    # sabotage: stored the answer on every Decrypt, a failure included - red.
+    test "a refused Decrypt is not cached", %{cache: cache, option: option} do
+      {_state, row} = GcpKmsCase.provisioned(@selector)
+      state = cached(option, store([row]))
+      Process.put(CountingKms, [404, 404])
+      reason = {:invalid_key_descriptor, {:kms_refused, 404}}
+
+      assert {:error, ^reason} = GcpKms.decryption_keys(state, @selector)
+      assert {:error, ^reason} = GcpKms.decryption_keys(state, @selector)
+      assert decrypts() == 2
+      assert UnwrapCache.size(cache) == 0
+    end
+
+    # sabotage: stored junk under the key on a failed Decrypt - red, the next call
+    # makes no Decrypt.
+    test "a transient failure is not cached", %{option: option} do
+      {_state, row} = GcpKmsCase.provisioned(@selector)
+      state = cached(option, store([row]))
+      Process.put(CountingKms, [429])
+
+      assert {:error, {:key_unavailable, @selector}} = GcpKms.decryption_keys(state, @selector)
+      assert {:ok, _keys} = GcpKms.decryption_keys(state, @selector)
+      assert decrypts() == 2
+    end
+
+    # sabotage: stored junk under the key on a failed Decrypt - red, the cache
+    # holds an entry.
+    test "a wrong-size answer is not cached", %{cache: cache, option: option} do
+      {_state, row} = GcpKmsCase.provisioned(@selector)
+
+      state =
+        GcpKmsCase.state(store: store([row]), http_client: ShortKeyKms, unwrap_cache: option)
+
+      assert {:error, {:invalid_key_descriptor, :material_size}} =
+               GcpKms.decryption_keys(state, @selector)
+
+      assert UnwrapCache.size(cache) == 0
+    end
+
+    # sabotage: answered from the cache before reading the store - red, a
+    # deleted row is still served.
+    test "no row is unknown_key before any cache step, warm or not", %{option: option} do
+      {_state, row} = GcpKmsCase.provisioned(@selector)
+      Process.put(:enc_b8vs_rows, [row])
+      state = cached(option, fn _ref -> {:ok, Process.get(:enc_b8vs_rows)} end)
+
+      {:ok, _keys} = GcpKms.decryption_keys(state, @selector)
+      _drained = {decrypts(), own_events()}
+      Process.put(:enc_b8vs_rows, [])
+
+      assert {:error, {:unknown_key, @selector}} = GcpKms.decryption_keys(state, @selector)
+      assert decrypts() == 0
+      assert own_events() == []
+    end
+
+    # sabotage: the owner answered :miss for a fresh entry - red, two Decrypts.
+    test "authorized: a scope reads its own cached key", %{option: option} do
+      {_state, row} = GcpKmsCase.provisioned(@selector)
+      state = cached(option, store([row]))
+
+      {:ok, [%Aes{material: m1}]} = GcpKms.decryption_keys(state, @selector)
+      _drained = decrypts()
+
+      assert {:ok, [%Aes{material: ^m1}]} = GcpKms.decryption_keys(state, @selector)
+      assert decrypts() == 0
+    end
+
+    # sabotage: looked the row up in the cache before validate_rows/2 - red,
+    # another scope's warm key is served.
+    test "unauthorized: another scope's row is refused before the cache", %{option: option} do
+      {_state, row} = GcpKmsCase.provisioned(@selector)
+      state = cached(option, fn _ref -> {:ok, [row]} end)
+
+      {:ok, _keys} = GcpKms.decryption_keys(state, @selector)
+      _drained = {decrypts(), own_events()}
+
+      assert {:error, {:invalid_key_descriptor, :invalid_row}} =
+               GcpKms.decryption_keys(state, @other)
+
+      assert decrypts() == 0
+      assert own_events() == []
+    end
+
+    # sabotage: dropped scope_ref from cache_key/2 - red, scope-43 is served
+    # scope-42's material.
+    test "other scope: a warm scope never satisfies a second scope", %{option: option} do
+      {provisioning, row} = GcpKmsCase.provisioned(@selector)
+      {_other_state, other} = GcpKmsCase.provisioned(@other)
+      state = cached(option, two_scopes(row, other))
+
+      {:ok, [%Aes{material: m1}]} = GcpKms.decryption_keys(state, @selector)
+      _drained = decrypts()
+
+      assert {:ok, [%Aes{material: m2}]} = GcpKms.decryption_keys(state, @other)
+      assert_received {:kms_decrypt, key_id}
+      assert key_id == key_id(provisioning, @other)
+      refute m2 == m1
+    end
+
+    # Two scopes sharing one CryptoKey through a host's key_id_fun, and a
+    # store that answers scope-43 a row carrying scope-43's own reference but
+    # scope-42's wrapping: validate_row/2 passes it, and only the binding in
+    # Decrypt refuses it. A warm scope-42 entry must not answer first.
+    # sabotage: dropped scope_ref from cache_key/2 - red, scope-43 is served
+    # scope-42's key.
+    test "a wrapping moved to another scope's row is refused with the cache warm", %{
+      option: option
+    } do
+      shared = [key_id_fun: fn _selector -> "s-shared" end]
+      {_state, row} = GcpKmsCase.provisioned(@selector, shared)
+      ref_43 = Reference.derive(GcpKmsCase.subkey(), @other)
+      moved = %{row | scope_ref: ref_43, name: Envelope.key_name(ref_43, row.version)}
+
+      state =
+        GcpKmsCase.state(
+          [store: two_scopes(row, moved), http_client: CountingKms, unwrap_cache: option] ++
+            shared
+        )
+
+      {:ok, _keys} = GcpKms.decryption_keys(state, @selector)
+
+      assert {:error, {:invalid_key_descriptor, {:kms_refused, 400}}} =
+               GcpKms.decryption_keys(state, @other)
+
+      assert decrypts() == 2
+    end
+
+    # sabotage: built the cache key from the bare key id rather than the
+    # resource name - red, a configuration on another ring is served the
+    # first ring's entry.
+    test "a second key ring sharing the cache never shares an entry", %{option: option} do
+      {_state, row} = GcpKmsCase.provisioned(@selector)
+      state = cached(option, store([row]))
+
+      other_ring =
+        GcpKmsCase.state(
+          store: store([row]),
+          http_client: CountingKms,
+          unwrap_cache: option,
+          key_ring: "other-ring"
+        )
+
+      {:ok, _keys} = GcpKms.decryption_keys(state, @selector)
+      {:ok, _keys} = GcpKms.decryption_keys(other_ring, @selector)
+
+      assert decrypts() == 2
+    end
+
+    # sabotage: raised from fetch/3 on a dead owner instead of answering
+    # :bypass - red.
+    test "a cache process that is not running is bypassed" do
+      {_state, row} = GcpKmsCase.provisioned(@selector)
+      state = cached([name: :enc_no_such_cache], store([row]))
+      resolve = fn -> GcpKms.decryption_keys(state, @selector) end
+
+      assert {:ok, _keys} = no_exit(resolve)
+      assert {:ok, _keys} = no_exit(resolve)
+      assert decrypts() == 2
+      assert own_events() == [:bypassed, :bypassed]
+    end
+
+    # sabotage: made delete_target/2's select delete nothing - red, one Decrypt.
+    test "after a clear the next call unwraps again", %{cache: cache, option: option} do
+      {_state, row} = GcpKmsCase.provisioned(@selector)
+      state = cached(option, store([row]))
+
+      {:ok, _keys} = GcpKms.decryption_keys(state, @selector)
+      _answer = UnwrapCache.clear(cache, row.scope_ref)
+      {:ok, _keys} = GcpKms.decryption_keys(state, @selector)
+
+      assert decrypts() == 2
+    end
+
+    # sabotage: emitted :missed with the whole reason as metadata - red, the
+    # reason_tag is not the head and the selector rides along.
+    test "the :missed event carries the latency and the outcome", %{option: option} do
+      {_state, row} = GcpKmsCase.provisioned(@selector)
+      state = cached(option, store([row]))
+
+      at(0)
+      {:ok, _keys} = GcpKms.decryption_keys(state, @selector)
+      Process.put(CountingKms, [503])
+      at(60_000)
+      {:error, _reason} = GcpKms.decryption_keys(state, @selector)
+
+      assert [{ok_m, ok_md}, {error_m, error_md}] = missed()
+      assert is_integer(ok_m.duration) and ok_m.duration >= 0
+      assert is_integer(error_m.duration) and error_m.duration >= 0
+      assert ok_md == %{cache: option[:name], outcome: :ok}
+
+      assert error_md == %{cache: option[:name], outcome: :error, reason_tag: :key_unavailable}
+    end
+
+    # sabotage: dropped the wrapped digest from cache_key/2 - red, the moved
+    # wrapping is served the honest row's warm entry.
+    test "the binding checks still fail closed with the cache warm", %{
+      cache: cache,
+      option: option
+    } do
+      {_state, row} = GcpKmsCase.provisioned(@selector)
+      {_other_state, other} = GcpKmsCase.provisioned(@other)
+      Process.put(:enc_b8vs_rows, [row])
+      state = cached(option, fn _ref -> {:ok, Process.get(:enc_b8vs_rows)} end)
+
+      {:ok, _keys} = GcpKms.encryption_key(state, @selector)
+
+      Process.put(:enc_b8vs_rows, [%{row | version: 2}])
+
+      assert {:error, {:invalid_key_descriptor, {:kms_refused, 400}}} =
+               GcpKms.encryption_key(state, @selector)
+
+      Process.put(:enc_b8vs_rows, [%{row | wrapped: other.wrapped}])
+
+      assert {:error, {:invalid_key_descriptor, {:kms_refused, 400}}} =
+               GcpKms.encryption_key(state, @selector)
+
+      assert UnwrapCache.size(cache) == 1
+    end
+
+    # sabotage: the owner answered :miss for a fresh entry - red, two Decrypts.
+    test "encryption_key/2 shares the cache with the read side", %{option: option} do
+      {_state, row} = GcpKmsCase.provisioned(@selector)
+      state = cached(option, store([row]))
+
+      {:ok, [%Aes{material: m1}]} = GcpKms.decryption_keys(state, @selector)
+      _drained = decrypts()
+
+      assert {:ok, %Aes{material: ^m1}} = GcpKms.encryption_key(state, @selector)
+      assert decrypts() == 0
+    end
+
+    # sabotage: unwrapped every row on the write side - red, 2 Decrypt calls.
+    test "encryption_key/2 unwraps only the newest row", %{cache: cache, option: option} do
+      {provisioning, first} = GcpKmsCase.provisioned(@selector)
+      second = next_version(provisioning, first)
+      state = cached(option, store([second, first]))
+
+      {:ok, _key} = GcpKms.encryption_key(state, @selector)
+
+      assert decrypts() == 1
+      assert UnwrapCache.size(cache) == 1
+    end
+
+    # The vault's suspension gate runs ahead of both provider callbacks
+    # (ADR-0010 decision 3), and so ahead of the cache.
+    # sabotage: let the vault's suspension gate allow every scope - red, the read
+    # reaches the cache.
+    test "a vault-suspended scope never reaches the cache", %{option: option} do
+      {_state, row} = GcpKmsCase.provisioned(@selector)
+      opts = [store: store([row]), http_client: CountingKms, unwrap_cache: option]
+
+      start_supervised!(
+        Supervisor.child_spec({GcpKmsVaults.Cached, provider: {GcpKms, opts}},
+          restart: :temporary
+        )
+      )
+
+      {:ok, ciphertext} = GcpKmsVaults.Cached.encrypt("4111", key: @selector)
+      :ok = Encryptor.Vault.suspend(GcpKmsVaults.Cached, @selector)
+      _drained = own_events()
+
+      assert {:error, %Encryptor.Error{reason: {:key_unavailable, @selector}}} =
+               GcpKmsVaults.Cached.decrypt(ciphertext, key: @selector)
+
+      assert own_events() == []
+    end
+
+    # Every event of a whole read, inspected without limits, names no key,
+    # no wrapped blob, no selector, no scope reference, no key id and no
+    # resource name: the cache's name and atoms are all it carries.
+    # sabotage: put the row's key_id in the :missed metadata - red.
+    test "no event of a whole read carries a key-shaped value", %{cache: cache, option: option} do
+      {provisioning, row} = GcpKmsCase.provisioned(@selector)
+      state = cached(option, store([row]))
+
+      at(0)
+      {:ok, [%Aes{material: material}]} = GcpKms.decryption_keys(state, @selector)
+      at(10)
+      {:ok, _keys} = GcpKms.decryption_keys(state, @selector)
+      {:ok, 1} = UnwrapCache.clear(cache, row.scope_ref)
+      Process.put(CountingKms, [503])
+      at(20)
+      {:error, _reason} = GcpKms.decryption_keys(state, @selector)
+
+      rendered = inspect(drain_events(), limit: :infinity, printable_limit: :infinity)
+
+      secrets = [
+        material,
+        row.wrapped,
+        @selector,
+        row.scope_ref,
+        row.key_id,
+        GcpKms.crypto_key_name(provisioning, @selector)
+      ]
+
+      for secret <- secrets, form <- [secret, inspect(secret), Base.encode64(secret)] do
+        refute String.contains?(rendered, form)
+      end
+    end
+  end
+
+  defp cached(option, store_fun) do
+    GcpKmsCase.state(store: store_fun, http_client: CountingKms, unwrap_cache: option)
+  end
+
+  defp at(now), do: Process.put(:enc_b8vs_now, now)
+
+  # An exit is the failure the bypass test guards against, so it is turned
+  # into a value its assertion can compare.
+  defp no_exit(fun) do
+    fun.()
+  catch
+    :exit, reason -> {:exited, reason}
+  end
+
+  # Counts the Decrypt calls the counting transport reported since the last
+  # count, and forgets them.
+  defp decrypts(count \\ 0) do
+    receive do
+      {:kms_decrypt, _key_id} -> decrypts(count + 1)
+    after
+      0 -> count
+    end
+  end
+
+  defp two_scopes(row, other) do
+    ref_42 = Reference.derive(GcpKmsCase.subkey(), @selector)
+    ref_43 = Reference.derive(GcpKmsCase.subkey(), @other)
+
+    fn
+      ^ref_42 -> {:ok, [row]}
+      ^ref_43 -> {:ok, [other]}
+      _ref -> {:ok, []}
+    end
+  end
+
+  # A row at the same version, wrapping fresh material: what a store would
+  # answer after a level-1 rotation re-wrapped it, with new bytes standing in
+  # for "a different answer" so the test can tell the two apart.
+  defp rewrap(state, row) do
+    aad = Aad.encode(Envelope.binding(row.scope_ref, row.version, row.namespace))
+    {:ok, wrapped} = Api.encrypt(state, row.key_id, :crypto.strong_rand_bytes(32), aad)
+
+    %{row | wrapped: wrapped}
+  end
+
+  @cache_events [
+    [:encryptor, :unwrap_cache, :hit],
+    [:encryptor, :unwrap_cache, :missed],
+    [:encryptor, :unwrap_cache, :bypassed],
+    [:encryptor, :unwrap_cache, :evicted],
+    [:encryptor, :unwrap_cache, :cleared]
+  ]
+
+  # The handler table is global and this file runs async, so an event is
+  # forwarded only when this test's process emitted it (the provider emits
+  # on the caller) or it names this test's cache (the owner emits evicted
+  # and cleared).
+  defp capture(cache) do
+    id = "enc-b8vs-gk-#{System.unique_integer([:positive])}"
+
+    for event <- @cache_events do
+      :telemetry.attach({id, event}, event, &__MODULE__.forward/4, {self(), cache})
+      on_exit(fn -> :telemetry.detach({id, event}) end)
+    end
+  end
+
+  @doc false
+  def forward(event, measurements, metadata, {parent, cache}) do
+    if self() == parent or metadata[:cache] == cache,
+      do: send(parent, {:unwrap_cache_event, event, measurements, metadata})
+
+    :ok
+  end
+
+  defp drain_events(acc \\ []) do
+    receive do
+      {:unwrap_cache_event, event, measurements, metadata} ->
+        drain_events([{event, measurements, metadata} | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
+  end
+
+  defp own_events, do: Enum.map(drain_events(), fn {[_, _, name], _m, _md} -> name end)
+
+  defp events(cache) do
+    for {[_, _, name], _m, %{cache: ^cache}} <- drain_events(), do: name
+  end
+
+  defp missed do
+    for {[_, _, :missed], measurements, metadata} <- drain_events(),
+        do: {measurements, metadata}
   end
 
   defp store(rows) do
