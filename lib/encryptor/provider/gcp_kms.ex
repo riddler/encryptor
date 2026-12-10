@@ -235,8 +235,9 @@ defmodule Encryptor.Provider.GcpKms do
   re-wrapped row is a miss. A failed `Decrypt` is never stored and answers
   as the table above says.
 
-  With the option set and the cache process not running, resolution calls
-  `Decrypt` as it does without the option, stores nothing, and emits
+  With the option set and the cache process not running, or with a clock
+  that answers anything but an integer, resolution calls `Decrypt` as it
+  does without the option, stores nothing, and emits
   `[:encryptor, :unwrap_cache, :bypassed]`.
 
   A destroyed `CryptoKeyVersion` whose row is still in the store keeps being
@@ -653,7 +654,12 @@ defmodule Encryptor.Provider.GcpKms do
     key = cache_key(state, row)
     now = clock.()
 
-    case UnwrapCache.fetch(cache, key, now) do
+    # A host clock that answers anything but an integer is bypassed, never
+    # passed on: fetch/3 would refuse it with a function clause error whose
+    # blamed arguments carry the cache key.
+    answer = if is_integer(now), do: UnwrapCache.fetch(cache, key, now), else: :bypass
+
+    case answer do
       {:ok, material} ->
         Telemetry.unwrap_cache_hit(cache)
         {:ok, descriptor(row, material)}
