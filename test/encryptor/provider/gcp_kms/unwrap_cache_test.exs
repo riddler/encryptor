@@ -91,8 +91,8 @@ defmodule Encryptor.Provider.GcpKms.UnwrapCacheTest do
   defp absent, do: unique_name()
 
   describe "start_link/1" do
-    # sabotage: answered :bypass from fetch/3 unconditionally - red, because
-    # a started cache must answer its own lookups.
+    # sabotage: the owner answered :bypass for every lookup - red, because a
+    # started cache must answer its own lookups.
     test "starts under a name with both bounds", %{k1: k1} do
       {name, pid} = start_cache()
 
@@ -193,8 +193,8 @@ defmodule Encryptor.Provider.GcpKms.UnwrapCacheTest do
       assert UnwrapCache.fetch(name, k1, 1_000) == {:ok, @m1}
     end
 
-    # sabotage: compared age <= max_age_ms - 1_000 - red, the last served
-    # millisecond is 60_999 after an unwrap at 1_000.
+    # sabotage: moved the last served millisecond one earlier - red, the last
+    # served millisecond is 60_999 after an unwrap at 1_000.
     test "is served one millisecond before max_age", %{k1: k1} do
       {name, _pid} = start_cache()
       :ok = UnwrapCache.put(name, k1, @m1, 1_000)
@@ -202,8 +202,8 @@ defmodule Encryptor.Provider.GcpKms.UnwrapCacheTest do
       assert UnwrapCache.fetch(name, k1, 60_999) == {:ok, @m1}
     end
 
-    # sabotage: fresh?/3 ignored the age (always true) - red; compared
-    # age <= max_age_ms - red, an entry was served at exactly max_age.
+    # sabotage: fresh?/3 ignored the age (always true) - red, an entry was
+    # served at exactly max_age.
     test "is expired at exactly max_age, and the entry is deleted", %{k1: k1} do
       {name, _pid} = start_cache()
       :ok = UnwrapCache.put(name, k1, @m1, 1_000)
@@ -227,8 +227,7 @@ defmodule Encryptor.Provider.GcpKms.UnwrapCacheTest do
       assert UnwrapCache.fetch(name, k1, 0) == :miss
     end
 
-    # sabotage: looked entries up by the key with its version element
-    # dropped (a match on {ref, :_, ns, name, digest}) - red.
+    # sabotage: the owner looked entries up by scope reference alone - red.
     test "a different version is a different entry", %{k1: k1} do
       {name, _pid} = start_cache()
       :ok = UnwrapCache.put(name, k1, @m1, 0)
@@ -427,7 +426,8 @@ defmodule Encryptor.Provider.GcpKms.UnwrapCacheTest do
 
       :ok = UnwrapCache.put(name, k1, @m1, 0)
       :ok = UnwrapCache.put(name, k2, @m2, 0)
-      {:ok, 1} = UnwrapCache.clear(name, ref_42)
+
+      assert UnwrapCache.clear(name, ref_42) == {:ok, 1}
 
       assert UnwrapCache.fetch(name, k2, 0) == {:ok, @m2}
     end
@@ -435,7 +435,7 @@ defmodule Encryptor.Provider.GcpKms.UnwrapCacheTest do
     # The library ships no authorization (ADR-0012 Amendment A): this pins
     # that no caller check exists for a host to assume, and that the answer
     # is a bare count.
-    # sabotage: answered {:ok, count, entries} from handle_call({:clear, _}) -
+    # sabotage: answered {:ok, count, target} from handle_call({:clear, _}) -
     # red, the answer carries more than a count.
     test "no caller check, and no material in the answer", %{k1: k1, k1b: k1b, ref_42: ref_42} do
       {name, _pid} = start_cache()
@@ -509,8 +509,7 @@ defmodule Encryptor.Provider.GcpKms.UnwrapCacheTest do
       assert UnwrapCache.fetch(name, k1, 0) == :miss
     end
 
-    # sabotage: answered failed: [] whatever the remotes said - red; skipped
-    # the local clear when node() was not first in the list - red.
+    # sabotage: answered failed: [] whatever the remotes said - red.
     test "the local clear happens even when every remote fails", %{k1: k1, ref_42: ref_42} do
       {name, _pid} = start_cache()
       :ok = UnwrapCache.put(name, k1, @m1, 0)
