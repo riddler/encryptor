@@ -915,6 +915,7 @@ defmodule Encryptor.Provider.GcpKmsTest do
       assert own_events() == [:bypassed, :bypassed, :bypassed]
     end
 
+    # sabotage: let fetch/3 pass a dead owner's exit through - red, the read exits.
     test "a cache process that is not running is bypassed" do
       {_state, row} = GcpKmsCase.provisioned(@selector)
       state = cached([name: :enc_no_such_cache], store([row]))
