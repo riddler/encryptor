@@ -34,7 +34,7 @@ Add `encryptor` to the dependencies in your `mix.exs`:
 ```elixir
 def deps do
   [
-    {:encryptor, "~> 0.9.0"}
+    {:encryptor, "~> 0.10.0"}
   ]
 end
 ```
