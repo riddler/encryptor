@@ -606,6 +606,8 @@ defmodule Encryptor.Provider.GcpKmsTest do
       assert {:ok, %{unwrap_cache: nil}} = GcpKms.init(GcpKmsCase.opts())
     end
 
+    # sabotage: init/1 ignored the given clock - red, the clock answers a
+    # monotonic time, not 0.
     test "init/1 accepts a name and a clock", %{cache: cache, option: option} do
       assert {:ok, %{unwrap_cache: %{name: ^cache, clock: clock}}} =
                GcpKms.init(GcpKmsCase.opts(unwrap_cache: option))
@@ -613,6 +615,7 @@ defmodule Encryptor.Provider.GcpKmsTest do
       assert clock.() == 0
     end
 
+    # sabotage: the default clock answered an atom - red.
     test "init/1 defaults the clock to monotonic milliseconds", %{cache: cache} do
       assert {:ok, state} = GcpKms.init(GcpKmsCase.opts(unwrap_cache: [name: cache]))
       assert is_integer(state.unwrap_cache.clock.())
@@ -645,6 +648,7 @@ defmodule Encryptor.Provider.GcpKmsTest do
 
     # The bypass (ADR-0012 decision 7) is the runtime answer to a cache that
     # is not running, so init/1 does not look for the process.
+    # sabotage: init/1 required a process under the name - red.
     test "init/1 does not require the process to be running" do
       assert {:ok, %{unwrap_cache: %{name: :enc_no_such_cache}}} =
                GcpKms.init(GcpKmsCase.opts(unwrap_cache: [name: :enc_no_such_cache]))
@@ -890,6 +894,27 @@ defmodule Encryptor.Provider.GcpKmsTest do
 
     # sabotage: raised from fetch/3 on a dead owner instead of answering
     # :bypass - red.
+    # A host clock is checked only for its arity at init/1, so what it
+    # answers is checked on every call. fetch/3 refuses a time that is not an
+    # integer with a function clause error, and that error's blamed arguments
+    # would print the cache key.
+    # sabotage: passed the clock's answer to fetch/3 unchecked - red, the read
+    # raises.
+    test "a clock that answers no integer is bypassed, and nothing raises", %{cache: cache} do
+      {_state, row} = GcpKmsCase.provisioned(@selector)
+
+      for answer <- [1.5, nil, ~U[2026-12-10 00:00:00Z]] do
+        state = cached([name: cache, clock: fn -> answer end], store([row]))
+        resolve = fn -> GcpKms.decryption_keys(state, @selector) end
+
+        assert {:ok, [%Aes{}]} = no_raise(resolve)
+      end
+
+      assert decrypts() == 3
+      assert UnwrapCache.size(cache) == 0
+      assert own_events() == [:bypassed, :bypassed, :bypassed]
+    end
+
     test "a cache process that is not running is bypassed" do
       {_state, row} = GcpKmsCase.provisioned(@selector)
       state = cached([name: :enc_no_such_cache], store([row]))
@@ -1049,6 +1074,15 @@ defmodule Encryptor.Provider.GcpKmsTest do
 
   # An exit is the failure the bypass test guards against, so it is turned
   # into a value its assertion can compare.
+  # A raise is the failure the clock test guards against, so it is turned
+  # into a value its assertion can compare; the exception is not kept, since
+  # its message is the thing that must never print.
+  defp no_raise(fun) do
+    fun.()
+  rescue
+    exception -> {:raised, exception.__struct__}
+  end
+
   defp no_exit(fun) do
     fun.()
   catch
