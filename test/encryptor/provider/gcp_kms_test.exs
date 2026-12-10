@@ -654,8 +654,8 @@ defmodule Encryptor.Provider.GcpKmsTest do
                GcpKms.init(GcpKmsCase.opts(unwrap_cache: [name: :enc_no_such_cache]))
     end
 
-    # sabotage: fetch/3 ignored the age - red on row 2's twin below; here,
-    # answered :miss always - red, 2 Decrypt calls.
+    # sabotage: the owner answered :miss for a fresh entry - red, 2 Decrypt
+    # calls.
     test "a second call inside max_age makes no Decrypt", %{cache: cache, option: option} do
       {_state, row} = GcpKmsCase.provisioned(@selector)
       state = cached(option, store([row]))
@@ -694,8 +694,10 @@ defmodule Encryptor.Provider.GcpKmsTest do
       assert own_events() == []
     end
 
-    # sabotage: dropped the version from cache_key/2 - red, the second
-    # version is served the first's material.
+    # sabotage: keyed the cache on the CryptoKey resource name alone - red,
+    # the second version is served the first's material. Dropping the version
+    # alone leaves this green: the two rows' wrapped bytes differ, so the
+    # digest still parts them.
     test "two versions are two entries", %{option: option} do
       {provisioning, first} = GcpKmsCase.provisioned(@selector)
       second = next_version(provisioning, first)
@@ -726,8 +728,8 @@ defmodule Encryptor.Provider.GcpKmsTest do
       refute second.material == first.material
     end
 
-    # sabotage: on a failed Decrypt after a miss, served the expired entry
-    # (stale-on-error) - red.
+    # sabotage: fetch/3 ignored the age - red, the expired key is served while
+    # Cloud KMS is down.
     test "an expired entry and Cloud KMS down answer no stale key", %{option: option} do
       {_state, row} = GcpKmsCase.provisioned(@selector)
       state = cached(option, store([row]))
@@ -744,7 +746,8 @@ defmodule Encryptor.Provider.GcpKmsTest do
       assert decrypts() == 3
     end
 
-    # sabotage: stored the answer on every Decrypt, a failure included - red.
+    # sabotage: stored junk under the key on a failed Decrypt - red, the next
+    # call makes no Decrypt.
     test "a refused Decrypt is not cached", %{cache: cache, option: option} do
       {_state, row} = GcpKmsCase.provisioned(@selector)
       state = cached(option, store([row]))
@@ -783,8 +786,8 @@ defmodule Encryptor.Provider.GcpKmsTest do
       assert UnwrapCache.size(cache) == 0
     end
 
-    # sabotage: answered from the cache before reading the store - red, a
-    # deleted row is still served.
+    # sabotage: dropped rows/2's clause for an empty store answer - red, the
+    # empty answer no longer settles as unknown_key.
     test "no row is unknown_key before any cache step, warm or not", %{option: option} do
       {_state, row} = GcpKmsCase.provisioned(@selector)
       Process.put(:enc_b8vs_rows, [row])
@@ -827,8 +830,10 @@ defmodule Encryptor.Provider.GcpKmsTest do
       assert own_events() == []
     end
 
-    # sabotage: dropped scope_ref from cache_key/2 - red, scope-43 is served
-    # scope-42's material.
+    # sabotage: keyed the cache on the version and namespace alone - red,
+    # scope-43 is served scope-42's material. Dropping scope_ref alone leaves
+    # this green: scope-43 has its own resource name and wrapped bytes; the
+    # moved-wrapping test below is the one that isolates scope_ref.
     test "other scope: a warm scope never satisfies a second scope", %{option: option} do
       {provisioning, row} = GcpKmsCase.provisioned(@selector)
       {_other_state, other} = GcpKmsCase.provisioned(@other)
@@ -892,8 +897,6 @@ defmodule Encryptor.Provider.GcpKmsTest do
       assert decrypts() == 2
     end
 
-    # sabotage: raised from fetch/3 on a dead owner instead of answering
-    # :bypass - red.
     # A host clock is checked only for its arity at init/1, so what it
     # answers is checked on every call. fetch/3 refuses a time that is not an
     # integer with a function clause error, and that error's blamed arguments
@@ -939,8 +942,8 @@ defmodule Encryptor.Provider.GcpKmsTest do
       assert decrypts() == 2
     end
 
-    # sabotage: emitted :missed with the whole reason as metadata - red, the
-    # reason_tag is not the head and the selector rides along.
+    # sabotage: put the whole reason in :reason_tag - red, the reason_tag is
+    # not the head and the status rides along.
     test "the :missed event carries the latency and the outcome", %{option: option} do
       {_state, row} = GcpKmsCase.provisioned(@selector)
       state = cached(option, store([row]))
@@ -1036,7 +1039,7 @@ defmodule Encryptor.Provider.GcpKmsTest do
     # Every event of a whole read, inspected without limits, names no key,
     # no wrapped blob, no selector, no scope reference, no key id and no
     # resource name: the cache's name and atoms are all it carries.
-    # sabotage: put the row's key_id in the :missed metadata - red.
+    # sabotage: added the unwrapped descriptor to the :missed metadata - red.
     test "no event of a whole read carries a key-shaped value", %{cache: cache, option: option} do
       {provisioning, row} = GcpKmsCase.provisioned(@selector)
       state = cached(option, store([row]))
