@@ -47,21 +47,28 @@ defmodule Encryptor.Telemetry do
   | `[:encryptor, :decrypt, :start]` / `[..., :stop]` | span | `decrypt/2` |
   | `[:encryptor, :rekey, :start]` / `[..., :stop]` | span | `rekey/2` |
   | `[:encryptor, :provider, :start]` / `[..., :stop]` | span | one `encryption_key/2` or `decryption_keys/2` round trip |
+  | `[:encryptor, :unwrap_cache, :hit]` | point | `Encryptor.Provider.GcpKms` served a fresh unwrapped key from its unwrap cache |
+  | `[:encryptor, :unwrap_cache, :missed]` | point | an unwrap cache lookup missed and the provider called `Decrypt` |
+  | `[:encryptor, :unwrap_cache, :bypassed]` | point | the unwrap cache process could not be reached, and the provider called `Decrypt` |
+  | `[:encryptor, :unwrap_cache, :evicted]` | point | a store at the cache's bound, or a sweep, deleted entries |
+  | `[:encryptor, :unwrap_cache, :cleared]` | point | a clear deleted entries |
 
   The eight span halves - four pairs - are specified by ADR-0006 and emitted
   by the paths they instrument (that record's decision 10), all of which are
-  written. `events/0` returns thirteen names: the five point events above and
-  those eight halves.
+  written. `events/0` returns eighteen names: the ten point events above and
+  those eight halves. The five `:unwrap_cache` events are ADR-0012's, emitted
+  only when a host has started `Encryptor.Provider.GcpKms.UnwrapCache` and
+  named it in the provider's `unwrap_cache:` option.
 
   ## Measurements
 
   | Measurement | Unit | On |
   |---|---|---|
-  | `duration` | `:native` | every span stop, and `:recycled` |
-  | `system_time` | `:native` | every span start and every point event |
+  | `duration` | `:native` | every span stop, `:recycled`, and `:missed`, where it is the `Decrypt` round trip |
+  | `system_time` | `:native` | every span start and every point event but `:missed`, `:evicted` and `:cleared` |
   | `size` | bytes | `[:encryptor, :encrypt, :start]` and `[:encryptor, :decrypt, :stop]` |
   | `candidates` | count | `[:encryptor, :provider, :stop]` on a successful `decryption_keys/2` |
-  | `count` | count | `[:encryptor, :suspension, :changed]` when `outcome` is `:ok`: the scopes in the view after the action |
+  | `count` | count | `[:encryptor, :suspension, :changed]` when `outcome` is `:ok`: the scopes in the view after the action; `:evicted` and `:cleared`: the entries deleted |
 
   ## Metadata
 
@@ -72,19 +79,26 @@ defmodule Encryptor.Telemetry do
 
   | Key | Type | On |
   |---|---|---|
-  | `vault` | `module()` | every event |
+  | `vault` | `module()` | every event but the five `:unwrap_cache` events |
   | `operation` | `t:Encryptor.Error.operation/0` | spans, `:start_refused` |
   | `span_ref` | `reference()` | span halves |
-  | `outcome` | `:ok \| :error` | span stops, `:recycled`, `:changed` |
+  | `outcome` | `:ok \| :error` | span stops, `:recycled`, `:changed`, `:missed` |
   | `reason_tag` | `t:reason_tag/0` | when `outcome` is `:error` |
   | `provider` | `module()` | provider spans |
   | `callback` | `:encryption_key \\| :decryption_keys` | provider spans |
   | `cache` | `boolean()` | `[:encryptor, :vault, :started]` |
+  | `cache` | `atom()` | the five `:unwrap_cache` events: the cache process's name |
   | `profile` | `:single \\| :scoped` | `[:encryptor, :vault, :started]` |
   | `reference_check` | `:verified \\| :unpinned` | `[:encryptor, :vault, :started]` |
   | `scope_ref` | `String.t()` | the four span names' halves, only when `:telemetry_scope_ref` is on |
   | `action` | `:suspend \| :reinstate \| :refresh` | `[:encryptor, :suspension, :changed]` |
   | `store` | `module()` | `[:encryptor, :suspension, :changed]`: the store module, never its state or options |
+  | `reason` | `:expired \| :capacity` | `[:encryptor, :unwrap_cache, :evicted]` |
+  | `target` | `:scope \| :all` | `[:encryptor, :unwrap_cache, :cleared]` |
+
+  The `:unwrap_cache` events carry no scope reference, key id, selector,
+  version, resource name or material, and the opt-in scope dimension below
+  does not extend to them (ADR-0012 decision 9).
 
   ## Suspension changes
 
@@ -148,7 +162,17 @@ defmodule Encryptor.Telemetry do
                    half <- [:start, :stop],
                    do: [:encryptor, name, half]
 
-  @events @vault_events ++ @span_events
+  # ADR-0012 decision 9: added to the closed list, as ADR-0006 decision 3
+  # permits.
+  @unwrap_cache_events [
+    [:encryptor, :unwrap_cache, :hit],
+    [:encryptor, :unwrap_cache, :missed],
+    [:encryptor, :unwrap_cache, :bypassed],
+    [:encryptor, :unwrap_cache, :evicted],
+    [:encryptor, :unwrap_cache, :cleared]
+  ]
+
+  @events @vault_events ++ @span_events ++ @unwrap_cache_events
 
   @typedoc "The operations that open a span pair."
   @type span_name :: :encrypt | :decrypt | :rekey | :provider
@@ -192,12 +216,14 @@ defmodule Encryptor.Telemetry do
           optional(:reason_tag) => reason_tag(),
           optional(:provider) => module(),
           optional(:callback) => :encryption_key | :decryption_keys,
-          optional(:cache) => boolean(),
+          optional(:cache) => boolean() | atom(),
           optional(:profile) => Config.profile(),
           optional(:reference_check) => :verified | :unpinned,
           optional(:scope_ref) => String.t(),
           optional(:action) => :suspend | :reinstate | :refresh,
-          optional(:store) => module()
+          optional(:store) => module(),
+          optional(:reason) => :expired | :capacity,
+          optional(:target) => :scope | :all
         }
 
   @doc """
@@ -210,7 +236,7 @@ defmodule Encryptor.Telemetry do
       true
 
       iex> length(Encryptor.Telemetry.events())
-      13
+      18
   """
   @spec events() :: [[atom(), ...], ...]
   def events, do: @events
@@ -346,6 +372,65 @@ defmodule Encryptor.Telemetry do
         reason_tag: :suspension_store_unavailable
       }
     )
+  end
+
+  @doc false
+  # `[:encryptor, :unwrap_cache, :hit]` (ADR-0012 decision 9). The cache's
+  # name and a clock reading: a hit has nothing else to report, and anything
+  # it could say about the entry would name a scope or a key.
+  @spec unwrap_cache_hit(atom()) :: :ok
+  def unwrap_cache_hit(cache) do
+    execute([:encryptor, :unwrap_cache, :hit], %{system_time: System.system_time()}, %{
+      cache: cache
+    })
+  end
+
+  @doc false
+  # `[:encryptor, :unwrap_cache, :missed]`. The `Decrypt` round trip's
+  # duration and its outcome, with a failure reduced to its tag: the reason's
+  # second element is a selector or a status, and neither leaves the process.
+  @spec unwrap_cache_missed(atom(), integer(), {:ok, term()} | {:error, Error.reason()}) :: :ok
+  def unwrap_cache_missed(cache, duration, result) do
+    metadata =
+      case result do
+        {:ok, _descriptor} -> %{cache: cache, outcome: :ok}
+        {:error, reason} -> %{cache: cache, outcome: :error, reason_tag: reason_tag(reason)}
+      end
+
+    execute([:encryptor, :unwrap_cache, :missed], %{duration: duration}, metadata)
+  end
+
+  @doc false
+  # `[:encryptor, :unwrap_cache, :bypassed]`. The cache process could not be
+  # reached and the provider called `Decrypt` without it; this event is the
+  # only signal that a configured cache is not running.
+  @spec unwrap_cache_bypassed(atom()) :: :ok
+  def unwrap_cache_bypassed(cache) do
+    execute([:encryptor, :unwrap_cache, :bypassed], %{system_time: System.system_time()}, %{
+      cache: cache
+    })
+  end
+
+  @doc false
+  # `[:encryptor, :unwrap_cache, :evicted]`. How many entries left, and why:
+  # outside their age window, or the oldest at the bound.
+  @spec unwrap_cache_evicted(atom(), pos_integer(), :expired | :capacity) :: :ok
+  def unwrap_cache_evicted(cache, count, reason) when reason in [:expired, :capacity] do
+    execute([:encryptor, :unwrap_cache, :evicted], %{count: count}, %{
+      cache: cache,
+      reason: reason
+    })
+  end
+
+  @doc false
+  # `[:encryptor, :unwrap_cache, :cleared]`. How many entries a clear deleted,
+  # and whether it targeted one scope or all: never which scope.
+  @spec unwrap_cache_cleared(atom(), pos_integer(), :scope | :all) :: :ok
+  def unwrap_cache_cleared(cache, count, target) when target in [:scope, :all] do
+    execute([:encryptor, :unwrap_cache, :cleared], %{count: count}, %{
+      cache: cache,
+      target: target
+    })
   end
 
   @typedoc false

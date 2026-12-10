@@ -68,6 +68,9 @@ defmodule Encryptor.Provider.GcpKms do
       everything the derivation guarantees becomes the host's obligation.
     * `:timeout` - per call, milliseconds, default `5_000`. This is the bound
       ADR-0002's roadmap line asked for on a provider that does network I/O.
+    * `:unwrap_cache` - absent by default. `[name: name]`, and optionally
+      `clock:`, names a running `Encryptor.Provider.GcpKms.UnwrapCache`; see
+      "The unwrap cache" below.
 
   ### The HTTP client contract
 
@@ -203,6 +206,45 @@ defmodule Encryptor.Provider.GcpKms do
   `{:key_unavailable, selector}` whatever the status, and a scope the store
   already holds a row for answers `{:key_name_in_use, selector}`.
 
+  ## The unwrap cache
+
+  ADR-0012. Without the `:unwrap_cache` option this provider makes one
+  `Decrypt` per row on every call, and nothing below applies. With it, the
+  provider consults a bounded, per-node cache of unwrapped scope keys before
+  each `Decrypt`, so a second resolution of one scope key version inside the
+  cache's `max_age` makes no `Decrypt`:
+
+      unwrap_cache: [name: MyApp.UnwrapCache]
+
+  The host starts `Encryptor.Provider.GcpKms.UnwrapCache` under that name,
+  ahead of the vault, with both of its bounds; that module's documentation
+  says how, what a key's residency in node memory is, and the crash-dump
+  obligation a host takes on with it. `clock:`, a zero-arity function
+  returning integer milliseconds, defaults to
+  `System.monotonic_time(:millisecond)`. Any other key in the option is
+  refused: the bounds belong to the cache process. `init/1` does not need the
+  process to be running.
+
+  The lookup comes after the store read and after every row is checked
+  against the selector's own `scope_ref`, so a row another scope's store
+  answer carries is refused before any cache step, and a row the store no
+  longer answers is never looked up. An entry is keyed on the row's
+  `scope_ref`, `version` and `namespace`, the full `CryptoKey` resource name
+  and a SHA-256 of the row's wrapped bytes: a hit means Cloud KMS answered a
+  `Decrypt` for that exact request within `max_age`, and a new version or a
+  re-wrapped row is a miss. A failed `Decrypt` is never stored and answers
+  as the table above says.
+
+  With the option set and the cache process not running, resolution calls
+  `Decrypt` as it does without the option, stores nothing, and emits
+  `[:encryptor, :unwrap_cache, :bypassed]`.
+
+  A destroyed `CryptoKeyVersion` whose row is still in the store keeps being
+  served from a fresh entry until the entry passes `max_age` or is cleared,
+  because a hit does not ask Cloud KMS (ADR-0012 decision 10). The clear is
+  `Encryptor.Provider.GcpKms.UnwrapCache.clear/2` on one node and
+  `Encryptor.Provider.GcpKms.UnwrapCache.clear_cluster/3` across nodes.
+
   ## Two vocabularies of "version"
 
   ADR-0007 decision 7. Conflating them is the failure this table exists to
@@ -263,7 +305,8 @@ defmodule Encryptor.Provider.GcpKms do
   Amendment C; ADR-0002
   decisions 1, 5 and 6;
   ADR-0003 decisions 1, 4, 5, 6 and 8; ADR-0004 decisions 3, 4 and 7;
-  ADR-0005 decision 10 and procedure P3.
+  ADR-0005 decision 10 and procedure P3; ADR-0012, proposed, for the unwrap
+  cache.
   """
 
   @behaviour Encryptor.Provider
@@ -273,6 +316,8 @@ defmodule Encryptor.Provider.GcpKms do
   alias Encryptor.Provider
   alias Encryptor.Provider.GcpKms.Aad
   alias Encryptor.Provider.GcpKms.Api
+  alias Encryptor.Provider.GcpKms.UnwrapCache
+  alias Encryptor.Telemetry
   alias Encryptor.Vault.Reference
 
   # ADR-0003 decision 1: 32 bytes from the CSPRNG.
@@ -313,7 +358,8 @@ defmodule Encryptor.Provider.GcpKms do
           protection_level: :software | :hsm,
           key_id_prefix: String.t(),
           key_id_fun: (Provider.selector() -> String.t()) | nil,
-          timeout: pos_integer()
+          timeout: pos_integer(),
+          unwrap_cache: nil | %{name: atom(), clock: (-> integer())}
         }
 
   @doc """
@@ -332,7 +378,8 @@ defmodule Encryptor.Provider.GcpKms do
          :ok <- loaded(Keyword.fetch!(opts, :http_client), :request, 5),
          :ok <- token_server(Keyword.fetch!(opts, :goth)),
          {:ok, protection_level} <- protection_level(opts),
-         {:ok, key_id_fun} <- key_id_fun(opts) do
+         {:ok, key_id_fun} <- key_id_fun(opts),
+         {:ok, unwrap_cache} <- unwrap_cache(opts) do
       {:ok,
        %{
          project: Keyword.fetch!(opts, :project),
@@ -346,7 +393,8 @@ defmodule Encryptor.Provider.GcpKms do
          protection_level: protection_level,
          key_id_prefix: Keyword.get(opts, :key_id_prefix, @default_prefix),
          key_id_fun: key_id_fun,
-         timeout: Keyword.get(opts, :timeout, @default_timeout)
+         timeout: Keyword.get(opts, :timeout, @default_timeout),
+         unwrap_cache: unwrap_cache
        }}
     end
   end
@@ -377,10 +425,14 @@ defmodule Encryptor.Provider.GcpKms do
   @doc """
   Every live master key for the scope, newest first.
 
-  One `Decrypt` per row, on every call. The vault's materials cache sits in
-  front of the CMM rather than in front of the provider, so it does not reduce
-  that count, whatever `max_age` is set to (ADR-0002 Amendment A's A1,
-  ADR-0007 Amendment A's A1).
+  Without the `:unwrap_cache` option, one `Decrypt` per row, on every call.
+  The vault's materials cache sits in front of the CMM rather than in front
+  of the provider, so it does not reduce that count, whatever its `max_age`
+  is set to (ADR-0002 Amendment A's A1, ADR-0007 Amendment A's A1). The
+  provider's own unwrap cache does: with it set and running, a row whose
+  scope key version was unwrapped within the cache's `max_age` makes no
+  `Decrypt` ("The unwrap cache" above, ADR-0012). The store is read, and
+  every row checked, on every call either way.
   """
   @impl Provider
   @spec decryption_keys(state(), Provider.selector()) ::
@@ -591,20 +643,63 @@ defmodule Encryptor.Provider.GcpKms do
     end
   end
 
+  # Reached only with rows `rows/2` has validated against the selector's own
+  # scope_ref, so the cache is never consulted for another scope's row.
   @spec unwrap(state(), Provider.provisioned(), Provider.selector()) ::
           {:ok, Aes.t()} | {:error, Provider.reason()}
-  defp unwrap(state, row, selector) do
+  defp unwrap(%{unwrap_cache: nil} = state, row, selector), do: decrypt_row(state, row, selector)
+
+  defp unwrap(%{unwrap_cache: %{name: cache, clock: clock}} = state, row, selector) do
+    key = cache_key(state, row)
+    now = clock.()
+
+    case UnwrapCache.fetch(cache, key, now) do
+      {:ok, material} ->
+        Telemetry.unwrap_cache_hit(cache)
+        {:ok, descriptor(row, material)}
+
+      :bypass ->
+        Telemetry.unwrap_cache_bypassed(cache)
+        decrypt_row(state, row, selector)
+
+      :miss ->
+        started = System.monotonic_time()
+        result = decrypt_row(state, row, selector)
+        duration = System.monotonic_time() - started
+
+        # A failed or wrong-size `Decrypt` stores nothing (ADR-0012 decision 3).
+        case result do
+          {:ok, %Aes{material: material}} -> UnwrapCache.put(cache, key, material, now)
+          {:error, _reason} -> :ok
+        end
+
+        Telemetry.unwrap_cache_missed(cache, duration, result)
+        result
+    end
+  end
+
+  # ADR-0012 decision 2: every input of the `Decrypt` request - the binding's
+  # three fields, the full resource name and the wrapped bytes - is in the
+  # key, so a hit stands for the same request Cloud KMS answered.
+  @spec cache_key(state(), Provider.provisioned()) :: UnwrapCache.key()
+  defp cache_key(state, row) do
+    {row.scope_ref, row.version, row.namespace, Api.key_name(state, row.key_id),
+     :crypto.hash(:sha256, row.wrapped)}
+  end
+
+  @spec descriptor(Provider.provisioned(), binary()) :: Aes.t()
+  defp descriptor(row, material) do
+    %Aes{namespace: row.namespace, name: row.name, material: material, bits: row.bits}
+  end
+
+  @spec decrypt_row(state(), Provider.provisioned(), Provider.selector()) ::
+          {:ok, Aes.t()} | {:error, Provider.reason()}
+  defp decrypt_row(state, row, selector) do
     aad = aad(row.scope_ref, row.version, row.namespace)
 
     case Api.decrypt(state, row.key_id, row.wrapped, aad) do
       {:ok, material} when byte_size(material) * 8 == row.bits ->
-        {:ok,
-         %Aes{
-           namespace: row.namespace,
-           name: row.name,
-           material: material,
-           bits: row.bits
-         }}
+        {:ok, descriptor(row, material)}
 
       {:ok, _wrong_size} ->
         {:error, {:invalid_key_descriptor, :material_size}}
@@ -694,6 +789,34 @@ defmodule Encryptor.Provider.GcpKms do
       _other -> {:error, {:invalid_config, :provider, {:not_a_closure, :key_id_fun}}}
     end
   end
+
+  # ADR-0012 decision 6: a name and an optional clock, and nothing else - the
+  # bounds belong to the cache process, and a bound silently ignored here
+  # would read as set.
+  @spec unwrap_cache(keyword()) ::
+          {:ok, nil | %{name: atom(), clock: (-> integer())}}
+          | {:error, Encryptor.Error.reason()}
+  defp unwrap_cache(opts) do
+    case Keyword.get(opts, :unwrap_cache) do
+      nil -> {:ok, nil}
+      cache -> unwrap_cache_option(cache)
+    end
+  end
+
+  defp unwrap_cache_option(cache) do
+    with true <- Keyword.keyword?(cache) and Keyword.keys(cache) -- [:name, :clock] == [],
+         {:ok, name} when is_atom(name) and name not in [nil, true, false] <-
+           Keyword.fetch(cache, :name) do
+      case Keyword.get(cache, :clock, &default_clock/0) do
+        clock when is_function(clock, 0) -> {:ok, %{name: name, clock: clock}}
+        _other -> {:error, {:invalid_config, :provider, {:not_a_closure, :unwrap_cache_clock}}}
+      end
+    else
+      _invalid -> {:error, {:invalid_config, :provider, :unwrap_cache}}
+    end
+  end
+
+  defp default_clock, do: System.monotonic_time(:millisecond)
 
   @spec translate(term(), Provider.selector()) :: Provider.reason()
   defp translate({:unknown_key, _key} = reason, _selector), do: reason
