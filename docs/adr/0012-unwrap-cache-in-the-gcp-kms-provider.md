@@ -496,8 +496,10 @@ says.
   and creates a `:private` table; `format_status/1` (`:328`) redacts the
   message and the state; `put/4` (`:174`) sends the material inside a
   closure. Entries are deleted, by `:ets.delete/2`, `select_delete/2` or
-  `delete_all_objects/1`, never overwritten in place, and the table goes
-  with its owner.
+  `delete_all_objects/1`, and a re-store of a present key (decision 4)
+  replaces the object through `:ets.insert/2` (`:291`); in each case the old
+  binary is left for the runtime to reuse, never overwritten in place, and
+  the table goes with its owner.
 - **Decision 6.** The provider's private `unwrap_cache/1` (`gcp_kms.ex:805`)
   accepts only `:name` and `:clock`, refuses any other key, and does not
   look the process up. `lib/encryptor/provider.ex` carries the one exception
@@ -517,7 +519,7 @@ says.
   `clear_cluster/3`.
 - **Decision 9.** `Encryptor.Telemetry`'s `@unwrap_cache_events` (`:167`)
   are the five names, `events/0` (`:242`) lists them, and the five emitters
-  (`:382-429`) put exactly the record's measurements and metadata;
+  (`:382-434`) put exactly the record's measurements and metadata;
   `:telemetry.execute/3` is still called only from `Encryptor.Telemetry`.
 - **Decision 10.** The key carries the row's scope master key version and
   the digest of the wrapped bytes, never a `CryptoKeyVersion`, so both
@@ -543,7 +545,7 @@ and the `:distributed` rows call `Node.start` and `:peer`, which
 `test/test_helper.exs` excludes by a fifth tag. The point those sentences
 carried holds: CI still starts no distributed node.
 
-Two shipped behaviours the record does not state, neither contrary to it:
+Three shipped behaviours the record does not state, none contrary to it:
 
 - A provider `clock:` that answers anything but an integer is treated as
   decision 7's bypass: `unwrap/3` does not call `fetch/3`, emits
@@ -558,6 +560,14 @@ Two shipped behaviours the record does not state, neither contrary to it:
   `sweep_interval:` with `{:invalid_config, :unwrap_cache, :sweep_interval}`,
   which the typespec section's refusal list, "a proposal, not landed code",
   does not name.
+- `clear_cluster/3` clears this node only when `node()` is in its `nodes:`
+  list (`unwrap_cache.ex:228-231`). With the default list, or any list that
+  includes `node()`, decision 8's "clears this node by a direct `clear/2`"
+  and "This node is cleared even when every remote fails" hold, and the
+  tests "with no peers, clears this node" and "the local clear happens even
+  when every remote fails" pin them. An injected `nodes:` that leaves
+  `node()` out does not clear this node, and the answer lists it under
+  neither `cleared` nor `failed`.
 
 Sentences that name the record's own status and are met by this Note rather
 than edited: the Consequences' "code may implement it at proposed ... and
