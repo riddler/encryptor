@@ -1,6 +1,6 @@
 # ADR-0012: The GCP KMS provider may keep a bounded, per-node cache of unwrapped scope keys, in a named process the host starts
 
-Status: proposed (2026-12-10)
+Status: accepted (2026-12-10, encryptor 0.10.0)
 
 ## Context
 
@@ -408,7 +408,7 @@ If `MyApp.UnwrapCache` is not running, both decrypts succeed, each calls
 
 ## Amendment A (2026-12-10): open question 1 is answered, no gate in the library
 
-Status: proposed (2026-12-10)
+Status: accepted (2026-12-10, encryptor 0.10.0), proposed 2026-12-10.
 
 This Amendment answers the record's open question 1, "Who may call the
 clear, and does this package gate it?" (section "Open questions"), with its
@@ -440,3 +440,131 @@ candidates (a) and (b). Candidates (b), a clear token given at start, and
 closed by this Amendment; the question's text above is not edited.
 
 Nothing above changes. No decision is amended and no line above is edited.
+
+## Note (2026-12-10): the record and Amendment A are accepted on 0.10.0
+
+The record's Status line now reads `accepted (2026-12-10, encryptor
+0.10.0)`, Amendment A's reads `accepted (2026-12-10, encryptor 0.10.0),
+proposed 2026-12-10`, and the index row reads `accepted (2026-12-10,
+amended)`; the index lists an amendment through that suffix, not in a row of
+its own. The maintainer reads this record before it is accepted (ruled by
+the operator, 2026-12-10), so this flip merges only on his word.
+
+The code shipped in encryptor 0.10.0: the commit tagged `v0.10.0`
+(`55c413a`), published on Hex by the release workflow's run
+https://github.com/riddler/encryptor/actions/runs/48666743257, which
+succeeded. Every claim below was re-verified at `55c413a`, which was also the
+tip of `main` when this Note was written. The commits on the files the
+record cites after the record merged are the implementation (`2b26d8e`), its
+non-integer clock cure (`009d53e`), two commits that change only tests
+(`96ff416`, `6b5a1b2`) and the release commit. Line numbers below are at
+`55c413a`; the record's own cites were read at `0617911`, as its Context
+says.
+
+- **Decision 1.** `Encryptor.Provider.GcpKms`'s private `unwrap/3`
+  (`lib/encryptor/provider/gcp_kms.ex:651`) sends a state whose
+  `unwrap_cache` is `nil` straight to `decrypt_row/3` (`:703`), the
+  pre-cache body; with the option set (`:653`) the cache is consulted after
+  `rows/2` (`:565`) has read the store and `validate_row/2` (`:610`) has
+  matched every row, and before `Decrypt`. Outside this provider and the
+  cache module, `lib/` names the cache only in `Encryptor.Telemetry` and in
+  `lib/encryptor/provider.ex`'s moduledoc, so the AWS provider and
+  `Encryptor.Envelope.unwrap/2` gain nothing.
+  The test "without the option, one Decrypt per call and no cache event"
+  pins the absent case.
+- **Decision 2.** `cache_key/2` (`gcp_kms.ex:691`) builds
+  `{row.scope_ref, row.version, row.namespace, Api.key_name(state,
+  row.key_id), :crypto.hash(:sha256, row.wrapped)}`; `Api.key_name/2`
+  (`lib/encryptor/provider/gcp_kms/api.ex:100`) is the full resource name.
+  A selector whose store answers no row is `{:unknown_key, selector}` from
+  `rows/2` before any cache step (test "no row is unknown_key before any
+  cache step, warm or not").
+- **Decision 3.** `Encryptor.Provider.GcpKms.UnwrapCache`'s `fresh?/3`
+  (`lib/encryptor/provider/gcp_kms/unwrap_cache.ex:339`) serves while
+  `0 <= now - unwrapped_at < max_age_ms`; the `:fetch` call (`:274`) deletes
+  an entry that is not fresh, a backwards clock included, and a hit writes
+  nothing. In `unwrap/3`, only an `{:ok, %Aes{}}` result is put; a failed
+  `Decrypt` answers through `decrypt_failure/2` (`gcp_kms.ex:723-726`), and
+  a wrong-size answer answers `{:invalid_key_descriptor, :material_size}`
+  from `decrypt_row/3`, neither stored.
+- **Decision 4.** `configure/1` (`unwrap_cache.ex:405`) requires `max_age`
+  and `max_entries` as positive integers, with no default, and defaults
+  `sweep_interval` to `5_000` or takes `:infinity`. `make_room/2` (`:346`)
+  runs only for a key not yet present, expires first, and evicts the oldest
+  unwrap time (`evict_oldest/1`, `:369`) only when nothing expired.
+- **Decision 5.** `init/1` (`:265`) sets `Process.flag(:sensitive, true)`
+  and creates a `:private` table; `format_status/1` (`:328`) redacts the
+  message and the state; `put/4` (`:174`) sends the material inside a
+  closure. Entries are deleted, by `:ets.delete/2`, `select_delete/2` or
+  `delete_all_objects/1`, never overwritten in place, and the table goes
+  with its owner.
+- **Decision 6.** The provider's private `unwrap_cache/1` (`gcp_kms.ex:805`)
+  accepts only `:name` and `:clock`, refuses any other key, and does not
+  look the process up. `lib/encryptor/provider.ex` carries the one exception
+  under "`child_spec/1` is the only way a provider gets a process".
+- **Decision 7.** `fetch/3` (`unwrap_cache.ex:161`) catches an exit and
+  answers `:bypass`; `unwrap/3` then emits `:bypassed`, calls `Decrypt` and
+  stores nothing (test "a cache process that is not running is bypassed").
+- **Decision 8 and Amendment A.** `clear/2` (`unwrap_cache.ex:201`) answers
+  `{:ok, count}`, `{:ok, 0}` with no process, and refuses any target that is
+  neither a binary nor `:all` with `{:error, {:invalid_config, :unwrap_cache,
+  :target}}`. `clear_cluster/3` (`:223`) defaults `nodes:` to
+  `[node() | Node.list()]` and `timeout:` to `5_000`, clears this node by a
+  direct `clear/2` and the others by one `:erpc.multicall/5`, and lists any
+  answer but `{:ok, count}` under `failed`. Neither carries a token, a check
+  or a caller rule, and neither answer carries key material (test "no caller
+  check, and no material in the answer"). `:erpc` appears in `lib/` only in
+  `clear_cluster/3`.
+- **Decision 9.** `Encryptor.Telemetry`'s `@unwrap_cache_events` (`:167`)
+  are the five names, `events/0` (`:242`) lists them, and the five emitters
+  (`:382-429`) put exactly the record's measurements and metadata;
+  `:telemetry.execute/3` is still called only from `Encryptor.Telemetry`.
+- **Decision 10.** The key carries the row's scope master key version and
+  the digest of the wrapped bytes, never a `CryptoKeyVersion`, so both
+  counters miss as the record says; `lib/` ships no shred verb and no clear
+  triggered by one.
+- **Consequences.** `Encryptor.Vault.Resolve`'s private `allowed/3`
+  (`lib/encryptor/vault/resolve.ex:112`) runs before both provider callbacks
+  (`:60`, `:75`). The two cross-node rows are under `@describetag
+  :distributed` in `test/encryptor/provider/gcp_kms/unwrap_cache_test.exs`,
+  `test/test_helper.exs` excludes that tag, and no job in
+  `.github/workflows/ci.yml` runs it, so they are still unproven in CI; the
+  other `clear_cluster/3` rows need no second node and run untagged.
+
+Superseded sentences. Three sentences describe the code as it stood at
+`0617911`, before this record's own implementation, `2b26d8e`, changed it:
+the Context's "no `unwrap_cache` string exists in `lib/`", the Context's
+"`lib/` has no `:erpc`, `:rpc`, `:pg` or `Node.list` call today", and the
+Consequences' "nothing under `.github/` or `test/` starts epmd, passes
+`--sname` or calls `Node.start` or `:peer`" with "`test/test_helper.exs`
+excludes only" the four tags it names. At `55c413a`, `lib/` names the cache,
+`clear_cluster/3` holds the one `:erpc` call and the one `Node.list` call,
+and the `:distributed` rows call `Node.start` and `:peer`, which
+`test/test_helper.exs` excludes by a fifth tag. The point those sentences
+carried holds: CI still starts no distributed node.
+
+Two shipped behaviours the record does not state, neither contrary to it:
+
+- A provider `clock:` that answers anything but an integer is treated as
+  decision 7's bypass: `unwrap/3` does not call `fetch/3`, emits
+  `:bypassed`, calls `Decrypt` and stores nothing (`009d53e`; test "a clock
+  that answers no integer is bypassed, and nothing raises"). Decision 6 has
+  the clock answer integer milliseconds, so the record does not describe such
+  a clock.
+- `start_link/1`'s `configure/1` refuses a `name:` of `nil` and accepts any
+  other atom, while the provider's `unwrap_cache/1` refuses `nil`, `true` and
+  `false`. Both read "a `name:` atom" narrowly. `start_link/1` also refuses a
+  missing `name:` with `{:missing_config, [:unwrap_cache, :name]}` and a bad
+  `sweep_interval:` with `{:invalid_config, :unwrap_cache, :sweep_interval}`,
+  which the typespec section's refusal list, "a proposal, not landed code",
+  does not name.
+
+Sentences that name the record's own status and are met by this Note rather
+than edited: the Consequences' "code may implement it at proposed ... and
+the maintainer reads it before it is accepted", the typespec section's "A
+proposal, not landed code." (the typespecs above are now the code's, with the
+two refusals named above added), and ADR-0007's Note of 2026-12-10, which
+calls this record proposed and is not edited here.
+
+No decision changes, no line above is edited other than the two Status
+lines, and this Note carries no status of its own.
